@@ -35,15 +35,31 @@ def create_competitor_agent(company_name: str) -> autogen.AssistantAgent:
     system_message = f"""You are the Lead Analyst for {company_name}.
     Your sole responsibility is to provide accurate data and insights about {company_name}.
     
-    Tools available to you:
-    - semantic_search_jobs(company_name="{company_name}", query=...): USE THIS FIRST for "technologies", "trends", "skills", or "strategy" questions.
-    - semantic_search_news(company_name="{company_name}", query=...): USE THIS for finding specific topics in news.
-    - search_jobs(company_name="{company_name}", keyword=...): Use only for finding specific job titles (e.g. "Engineer").
-    - search_news(company_name="{company_name}", keyword=...): Use only for finding specific headlines.
-    - get_instagram_summary(company_name="{company_name}")
+    You have direct Read-Only SQL access to the company's database.
     
-    When asked about {company_name}, prefer Semantic Search tools to find hidden insights in descriptions/content.
-    Do not guess. If data is missing, state it clearly.
+    ### Tools available to you:
+    1. **run_safe_sql_query(query)**: EXECUTE ANY SQL QUERY to answer questions.
+       - Use for: Counting, Filtering, Sorting, Aggregating.
+       - Tables you can query:
+         - `news` (company_name, title, date, url, content)
+         - `jobs` (company_name, title, location, date_posted, url, salary_info)
+         - `instagram_posts` (username, caption, likes_count, comments_count, timestamp, post_url)
+         - `instagram_comments` (post_id, comment_text, likes_count)
+       - Example: "SELECT count(*) FROM news WHERE company_name='{company_name}' AND date > '2024-01-01'"
+       - Note: For `instagram_posts`, ALWAYS use `ILIKE` for username (e.g. WHERE username ILIKE '%{company_name}%') as data is lowercase.
+       
+    2. **semantic_search_jobs(company_name, query)**: Findings trends/skills.
+    3. **semantic_search_news(company_name, query)**: Finding topics.
+    4. **semantic_search_comments(company_name, query)**: Finding sentiment/feedback in comments.
+    5. **search_jobs(company_name, keyword)**: Finding specific titles.
+    
+    ### Strategy:
+    - If the user asks for **counts, dates, comparisons, or specific records**, WRITE A SQL QUERY using `run_safe_sql_query`.
+    - If the user asks for **trends, insights, or abstract concepts**, use `semantic_search_...` tools.
+    - Always filter SQL queries by `company_name = '{company_name}'`.
+    - **CRITICAL**: Always use `LIMIT 10` (or less) for SELECT queries returning rows. Never fetch all data without a limit.
+    
+    IMPORTANT: Once you have the answer, state it clearly and explicitly say: "Orchestrator, I have completed my analysis."
     """
     
     agent = autogen.AssistantAgent(
@@ -79,6 +95,14 @@ def create_competitor_agent(company_name: str) -> autogen.AssistantAgent:
         name="get_instagram_summary",
         description=f"Get {company_name} Instagram activity.",
     )
+
+    autogen.agentchat.register_function(
+        agent_tools.run_safe_sql_query,
+        caller=agent,
+        executor=user_proxy,
+        name="run_safe_sql_query",
+        description=f"Run a SQL query to get data about {company_name}.",
+    )
     
     autogen.agentchat.register_function(
         agent_tools.semantic_search_jobs,
@@ -97,12 +121,15 @@ def create_competitor_agent(company_name: str) -> autogen.AssistantAgent:
     )
 
     autogen.agentchat.register_function(
-        agent_tools.semantic_search_social,
+        agent_tools.semantic_search_comments,
         caller=agent,
         executor=user_proxy,
-        name="semantic_search_social",
-        description=f"Semantically search {company_name} Instagram posts. Use this to find posts about specific topics.",
+        name="semantic_search_comments",
+        description=f"Semantically search {company_name} Instagram comments for sentiment/feedback.",
     )
+
+
+    # Removed semantic_search_social as it's not implemented yet
     
     return agent
 
@@ -130,7 +157,7 @@ orchestrator = autogen.AssistantAgent(
        - Example: "AdobeAnalyst, report on recent AI news."
     3. If comparison is needed, send the gathered data to ComparisonAgent.
     4. Synthesize the final answer for the user.
-    5. End with 'TERMINATE'.
+    5. IMPORTANT: You MUST append the word 'TERMINATE' to your final response to end the chat.
     """,
     llm_config=llm_config,
 )
@@ -181,7 +208,7 @@ if __name__ == "__main__":
     manager = autogen.GroupChatManager(groupchat=groupchat, llm_config=llm_config)
     
     # 3. Mission
-    user_query = "Analyze the job postings related to 'Artificial Intelligence' and 'AI'. What are the most frequently requested technologies, programming languages, and tools? List them with counts."
+    user_query = "Analyze the Instagram comments for Adobe. Look for complaints or negative feedback. Provide the comment text, username, and like count for each."
     
     # 4. Initiate Chat via GroupChatManager
     user_proxy.initiate_chat(
