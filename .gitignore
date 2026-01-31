@@ -1,0 +1,34 @@
+# Environment
+.env
+venv/
+__pycache__/
+*.pyc
+.python-version
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Temporary files
+.tmp/
+*.log
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Agent config (user-specific)
+.agent/
+
+# Large files
+*.docx
+*.tar
+*.gz
+
+# Gemini brain artifacts (conversation-specific)
+.gemini/
+
+# Archive folder (legacy scripts)
+archive/

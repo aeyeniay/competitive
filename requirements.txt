@@ -1,0 +1,6 @@
+pyautogen
+apify-client
+supabase
+python-dotenv
+pandas
+openai
