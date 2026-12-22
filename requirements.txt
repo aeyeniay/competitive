@@ -1,6 +1,5 @@
-pyautogen
-apify-client
+pyautogen[gemini]>=0.2.35,<0.3
+google-generativeai
 supabase
+apify-client
 python-dotenv
-pandas
-openai

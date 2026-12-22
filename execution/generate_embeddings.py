@@ -1,107 +1,64 @@
-import sys
-import os
-import time
-import google.generativeai as genai
-from dotenv import load_dotenv
+"""
+Creates the missing embeddings.
 
-# Add parent directory to path
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+Usage: python -m execution.generate_embeddings [jobs|news|instagram_posts|instagram_comments ...]
+Without arguments all tables are processed.
+"""
+import sys
+import time
 
 from execution.db_manager import get_supabase_client
+from execution.embeddings import embed
 
-load_dotenv()
+BATCH_SIZE = 50
+FETCH_LIMIT = 500  # rows per table and run
+DELAY = 4.5  # seconds between requests, for the free tier rate limit
 
-# Configuration
-# Batch processing: 50 items per request
-# Rate limit: 15 RPM -> 4.5s delay between requests
-RATE_LIMIT_DELAY = 4.5 
-API_BATCH_SIZE = 50 # Items sent to Gemini in one call
-FETCH_LIMIT = 500 # Total items to fetch from DB per run
-MODEL_NAME = "models/gemini-embedding-001"
-DIMENSIONS = 1536
+# table: (vector column, text columns, maximum number of characters)
+TABLES = {
+    "jobs": ("description_embedding", ["title", "description"], 30000),
+    "news": ("content_embedding", ["title", "summary", "content"], 30000),
+    "instagram_posts": ("caption_embedding", ["caption"], 30000),
+    "instagram_comments": ("comment_embedding", ["comment_text"], 8000),
+}
 
-def generate_embeddings():
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        print("Error: GEMINI_API_KEY not found.")
-        return 0, 0
-        
-    genai.configure(api_key=api_key)
-    supabase = get_supabase_client()
 
-    print(f"Fetching up to {FETCH_LIMIT} jobs without embeddings...")
-    response = supabase.table("jobs") \
-        .select("job_id, title, description") \
-        .is_("description_embedding", "null") \
-        .limit(FETCH_LIMIT) \
-        .execute()
-    
-    jobs = response.data
-    if not jobs:
-        print("No jobs found needing embeddings.")
-        return 0, 0
-    
-    print(f"Found {len(jobs)} jobs. Generating embeddings in batches of {API_BATCH_SIZE}...")
-    
-    success_count = 0
-    
-    # Process in chunks
-    for i in range(0, len(jobs), API_BATCH_SIZE):
-        batch = jobs[i : i + API_BATCH_SIZE]
-        
-        # Rate Limit Delay
-        if i > 0:
-            print(f"Waiting {RATE_LIMIT_DELAY}s...")
-            time.sleep(RATE_LIMIT_DELAY)
-            
+def build_text(row: dict, columns: list, max_chars: int) -> str:
+    return "\n".join(row[column] for column in columns if row.get(column)).strip()[:max_chars]
+
+
+def process_table(table: str) -> int:
+    """Embed the rows of one table that have no vector yet; returns the number of updated rows"""
+    vector_column, columns, max_chars = TABLES[table]
+    db = get_supabase_client()
+    rows = (
+        db.table(table).select(", ".join(["id", *columns])).is_(vector_column, "null").limit(FETCH_LIMIT).execute().data
+    )
+    items = [(row["id"], text) for row in rows if (text := build_text(row, columns, max_chars))]
+    done = 0
+    for start in range(0, len(items), BATCH_SIZE):
+        batch = items[start:start + BATCH_SIZE]
+        if start:
+            time.sleep(DELAY)
         try:
-            # Prepare texts
-            texts = []
-            valid_indices = [] # Track which items in batch are valid
-            
-            for idx, job in enumerate(batch):
-                text = f"{job.get('title', '')} \n {job.get('description', '')}"
-                if len(text) > 30000: text = text[:30000]
-                texts.append(text)
-                valid_indices.append(idx)
-            
-            if not texts:
-                continue
-
-            # API Call
-            result = genai.embed_content(
-                model=MODEL_NAME,
-                content=texts,
-                task_type="RETRIEVAL_DOCUMENT",
-                output_dimensionality=DIMENSIONS
-            )
-            
-            embeddings = result.get('embedding', [])
-            
-            # Map back to DB
-            # Ideally use upsert for speed, but loop update is safer if errors occur
-            # We'll use loop update for now to keep it simple and robust
-            
-            for j, embedding in enumerate(embeddings):
-                job_idx = valid_indices[j]
-                job_id = batch[job_idx]['job_id']
-                
-                supabase.table("jobs") \
-                    .update({"description_embedding": embedding}) \
-                    .eq("job_id", job_id) \
-                    .execute()
-                success_count += 1
-                
-            print(f"Processed batch {i//API_BATCH_SIZE + 1} ({len(embeddings)} items)")
-            
+            vectors = embed([text for _, text in batch], "retrieval_document")
         except Exception as e:
-            print(f"Error processing batch starting at index {i}: {e}")
+            print(f"{table}: batch at row {start} failed: {e}")
             if "429" in str(e):
-                print("Hit rate limit. Cooling down for 60s...")
+                print("Rate limit reached, waiting 60 seconds")
                 time.sleep(60)
+            continue  # the rows stay without a vector and are picked up by the next run
+        for (row_id, _), vector in zip(batch, vectors):
+            db.table(table).update({vector_column: vector}).eq("id", row_id).execute()
+            done += 1
+    print(f"{table}: {done} of {len(items)} rows embedded")
+    return done
 
-    print(f"Finished. Embedded {success_count}/{len(jobs)} jobs.")
-    return success_count, len(jobs)
 
 if __name__ == "__main__":
-    generate_embeddings()
+    selected = sys.argv[1:] or list(TABLES)
+    unknown = [name for name in selected if name not in TABLES]
+    if unknown:
+        raise SystemExit(f"Unknown table: {', '.join(unknown)}. Choose from: {', '.join(TABLES)}")
+    for name in selected:
+        process_table(name)

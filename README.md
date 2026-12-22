@@ -1,84 +1,88 @@
-# 🕵️‍♂️ Competitive Insight Swarm (CIS)
+# Competitor Insight Agents
 
-**CIS** is an advanced, autonomous Multi-Agent System designed for competitive intelligence analysis. It utilizes **Google Gemini** for reasoning and **Supabase (PostgreSQL)** for structured & vector data storage.
+A prototype that answers questions about companies from collected public data. A group of AI agents decides which data it needs, queries a PostgreSQL database with SQL or semantic search, and writes the answer.
 
-## 🚀 Key Features
+Example questions:
 
-*   **🧠 Schema-Aware Agents:** Agents understand the database structure and can autonomously write SQL queries.
-*   **🛠️ Text-to-SQL:** Converts natural language questions (e.g., "How many news in Dec?") into safe SQL queries.
-    *   *Self-Correction:* If a query fails (e.g., syntax error), the agent reads the error and fixes its own SQL.
-*   **❤️ Hybrid Search (Semantic + SQL):** Combines vector search with metadata filtering.
-    *   *Example:* "Find complaints (Semantic) in Adobe comments (SQL Filter)".
-*   **🛡️ Safety & Stability:**
-    *   Read-Only SQL access via RPC.
-    *   Strict `LIMIT` enforcement to prevent token overflows.
-    *   Anti-Loop mechanisms for concise answers.
+- *How many news articles did Adobe publish in December 2025?* (SQL)
+- *Which Instagram post has the fewest likes?* (SQL)
+- *What do people complain about in the comments?* (semantic search)
 
----
-
-## 🏗️ Architecture
-
-The system follows a "Hub and Spoke" architecture with a central Orchestrator.
+## How it works
 
 ```mermaid
-graph TD
-    User[User] -->|Asks Question| Orch[🤖 Orchestrator]
-    
-    Orch -->|Delegates Task| Adobe[🕵️‍♂️ Adobe Analyst]
-    Orch -->|Delegates Task| MS[🕵️‍♂️ Microsoft Analyst]
-    
-    subgraph "Knowledge Base (Supabase)"
-        Adobe -->|Text-to-SQL| SQL[(SQL Database)]
-        Adobe -->|Semantic Search| Vector[(Vector Store)]
-        SQL -->|Returns Count/Date| Adobe
-        Vector -->|Returns Sentiment/Topics| Adobe
+flowchart LR
+    subgraph Collecting
+        A[Apify] --> P[Python scripts] --> DB[(Supabase: PostgreSQL + pgvector)]
+        P --> E[Gemini embeddings] --> DB
     end
-    
-    Adobe -->|Report| Orch
-    Orch -->|Synthesized Answer| User
+    subgraph Answering
+        U[Question] --> O[Orchestrator]
+        O --> C[One analyst per company]
+        C -->|SQL or semantic search| DB
+        C --> K[Comparison agent]
+        K --> O
+        O --> R[Answer]
+    end
 ```
 
-## 🛠️ Tools & Capabilities
+1. **Collect:** news, job posts, Instagram posts and comments are collected with Apify and cleaned: index pages, files, old and undated articles are left out.
+2. **Embed:** Gemini turns the texts into vectors, which are stored next to the data with pgvector.
+3. **Ask:** an orchestrator passes the question to the analyst of each company. The analysts choose their tools themselves. A comparison agent joins in when several companies are involved.
 
-| Tool | Type | Description |
-| :--- | :--- | :--- |
-| **`run_safe_sql_query`** | **SQL** | Executes `SELECT` queries. Used for counting, dates, exact data. |
-| **`semantic_search_comments`** | **Hybrid** | Vector search + Metadata filter. Used for Sentiment Analysis. |
-| **`semantic_search_news`** | **Vector** | Finds news by topic/relevance. |
-| **`search_jobs`** | **Keyword** | Standard keyword search for job titles. |
+## Design decisions
 
----
+- **SQL and semantic search side by side.** Counts and dates need exact queries, opinions and topics need similarity. The analysts get both and rules for choosing.
+- **Limited database access for the agents.** Generated SQL runs in a database function owned by a role that can only read the four data tables. Results are cut at 50 rows.
+- **Errors go back to the agent.** A failed query returns the PostgreSQL message as text, so the agent can correct it.
+- **No code execution.** The agents can call the listed tools but cannot run code.
+- **Repeatable collecting.** Every table has a unique key, so a second run updates rows instead of duplicating them.
 
-## 💻 How to Run
+## Setup
 
-1.  **Activate Environment:**
-    ```bash
-    source venv/bin/activate
-    ```
+You need Python 3.10 to 3.12, a [Supabase](https://supabase.com) project, a Gemini API key and, for collecting data, an Apify token.
 
-2.  **Run the Swarm:**
-    ```bash
-    python3 main.py
-    ```
+```bash
+git clone https://github.com/aeyeniay/competitor-insight-agents.git
+cd competitor-insight-agents
+python -m venv venv && source venv/bin/activate   # Windows: venv\Scripts\activate
+pip install -r requirements.txt
+cp .env.example .env                              # then fill in the keys
+```
 
-3.  **Configuring Query:**
-    Edit `main.py` -> `user_query` variable to change the question.
-    
-    *Examples:*
-    *   `"How many Adobe news were published in December 2025?"` (SQL)
-    *   `"Find the Instagram post with the least likes."` (SQL + Logic)
-    *   `"Analyze Instagram comments for complaints."` (Hybrid Search)
+Run the three files in `migrations/` in order in the Supabase SQL editor.
 
----
+```bash
+# Collect data and create the embeddings
+python -m execution.scrape news https://news.adobe.com/news --company Adobe --limit 20
+python -m execution.scrape instagram adobe --limit 30
+python -m execution.scrape comments --limit 50
+python -m execution.generate_embeddings
 
-## 📂 Project Structure
+# Ask
+python main.py "What do people complain about in the comments?" --company Adobe
+python main.py "Compare the job posts of both companies" --company Adobe --company Microsoft
+```
 
-```text
-├── main.py                  # Entry Point (Agent Configuration & Orchestration)
-├── execution/
-│   └── agent_tools.py       # Tool Definitions (SQL & Vector wrappers)
-├── migrations/              # Database Schemas & RPC Functions
-│   ├── enable_agents_sql.sql    # Enables Text-to-SQL
-│   └── enable_comment_search.sql # Enables Hybrid Search
-└── archive/                 # Old debug scripts & logs
+The tests run without keys:
+
+```bash
+python -m unittest discover tests
+```
+
+## Limits
+
+- The answers are only as complete as the collected data, and the model can still misread a result.
+- Apify actors change over time; their field names may need an update in `execution/scrape.py`.
+- Check the terms of each website and the data protection rules that apply to you before you collect data. Comments contain user names, which are personal data.
+
+## Project structure
+
+```
+main.py                            agents and group chat
+execution/agent_tools.py           tools for the analysts
+execution/scrape.py                collecting and cleaning
+execution/generate_embeddings.py   embeddings for all tables
+migrations/                        tables, search functions, read-only SQL
+tests/                             tests without external services
 ```
